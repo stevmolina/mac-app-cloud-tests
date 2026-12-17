@@ -48,6 +48,7 @@ if [[ "${GRANT_TCC:-1}" == "1" ]]; then
   { grant kTCCServiceAccessibility; grant kTCCServiceScreenCapture; grant kTCCServicePostEvent; } >> "$LOG" 2>&1
 fi
 
+sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select service, client, auth_value from access where client='$BUNDLE_ID';" >> "$LOG" 2>&1
 shot 00-desktop-before
 open "$APP"
 step "launched"
@@ -57,7 +58,7 @@ shot 01-first-run-setup
 
 # ---- recording: start now so it shows setup, capsule and panel ------------------
 REC="$OUT/recording.mov"
-( screencapture -v -C -k -V 45 -x "$REC" >> "$OUT/recording.log" 2>&1 ) &
+( screencapture -v -C -k -V 75 -x "$REC" >> "$OUT/recording.log" 2>&1 ) &
 REC_PID=$!
 sleep 2
 
@@ -80,52 +81,66 @@ ONBOARD_UI=$(defaults read "$BUNDLE_ID" hasOnboarded 2>/dev/null || echo 0)
 # ---- turn on the Dynamic Island + clipboard history, relaunch --------------------
 osascript -e 'tell application "Vorssaint" to quit' >/dev/null 2>&1; sleep 2; pkill -x Vorssaint; sleep 1
 defaults write "$BUNDLE_ID" hasOnboarded -bool true
+defaults write "$BUNDLE_ID" autoCheckUpdates -bool false
 defaults write "$BUNDLE_ID" featureAvailable.notch -bool true
 defaults write "$BUNDLE_ID" notchEnabled -bool true
+defaults write "$BUNDLE_ID" notchHoverExpands -bool true
 defaults write "$BUNDLE_ID" featureAvailable.clipboardHistory -bool true
 defaults write "$BUNDLE_ID" clipboardHistoryEnabled -bool true
+defaults write "$BUNDLE_ID" clipboardHistoryShortcutEnabled -bool true
 open "$APP"
 step "relaunched with island + clipboard history (setup via UI=$ONBOARD_UI)"
 sleep 6
-printf 'cloud test clipboard item %s' "$(date)" | pbcopy
-sleep 2
+for item in "Cloud Mac test: first copied item" "https://github.com/stevmolina/notch-tasks" "Third clipboard entry $(date +%H:%M:%S)"; do
+  printf '%s' "$item" | pbcopy; sleep 1.5
+done
+sleep 1
 shot 03-desktop-with-capsule
-screencapture -x -R 0,0,1920,60 "$OUT/04-menu-bar.png" 2>>"$LOG"
 
-# ---- AX inventory of the menu bar extra ------------------------------------------
-step "status items: $(osa 'tell application "System Events" to tell process "Vorssaint" to get {description, position, size} of every menu bar item of menu bar 2')"
+# ---- screen size, menu bar extra position ----------------------------------------
+read -r SW SH < <(osa 'tell application "Finder" to get bounds of window of desktop' | awk -F', ' '{print $3, $4}')
+SW=${SW:-1024}; SH=${SH:-768}
+step "screen ${SW}x${SH}"
+screencapture -x -R "0,0,$SW,40" "$OUT/04-menu-bar.png" 2>>"$LOG"
+if ! command -v cliclick >/dev/null; then brew install -q cliclick >/dev/null 2>&1; fi
+step "cliclick: $(command -v cliclick || echo missing)"
+item=$(osa 'tell application "System Events" to tell process "Vorssaint" to get {position, size} of menu bar item 1 of menu bar 2' | tr -d ' ')
+step "status item: $item"
+IFS=, read -r ix iy iw ih <<<"$item"
+CX=$(( ${ix:-$((SW-270))} + ${iw:-44} / 2 )); TABY=$(( ${iy:-0} + ${ih:-24} + 97 ))
 step "windows: $(dump_windows)"
 
-# ---- click the menu bar icon -----------------------------------------------------
+# ---- click the menu bar icon (AX) and screenshot the panel -----------------------
 r=$(osa 'tell application "System Events" to tell process "Vorssaint" to click menu bar item 1 of menu bar 2')
 step "click status item via AX: $r"
 sleep 3
 shot 05-menu-panel
-step "windows after click: $(dump_windows)"
-
-# Fallback: physical click at the item position with cliclick.
-if ! command -v cliclick >/dev/null; then brew install -q cliclick >/dev/null 2>&1; fi
-x=1800; y=12
-pos=$(osa'tell application "System Events" to tell process "Vorssaint" to get position of menu bar item 1 of menu bar 2' | tr -d ' ')
-if [[ "$pos" =~ ^[0-9]+,[0-9]+$ ]]; then
-  x=$(( ${pos%,*} + 12 )); y=$(( ${pos#*,} + 10 ))
-  osa 'tell application "System Events" to key code 53' >/dev/null; sleep 1
-  cliclick "c:$x,$y" >> "$LOG" 2>&1; step "cliclick at $x,$y"
-  sleep 3; shot 06-menu-panel-cliclick
-fi
-
-# ---- open the capsule (hover/click its centre) -----------------------------------
-osa 'tell application "System Events" to key code 53' >/dev/null; sleep 1
-cliclick "m:960,15" >> "$LOG" 2>&1; sleep 2; shot 07-capsule-hover
-cliclick "c:960,15" >> "$LOG" 2>&1; sleep 3; shot 08-capsule-open
-osa 'tell application "System Events" to key code 53' >/dev/null
-
-# ---- clipboard history panel (default shortcut, if any) via the panel ------------
-cliclick "c:$x,$y" >> "$LOG" 2>&1; sleep 2
-for name in "System" "Utilities" "Clipboard"; do
-  r=$(osa "tell application \"System Events\" to tell process \"Vorssaint\" to click (first button of entire contents of window 1 whose description contains \"$name\" or name contains \"$name\")")
-  step "click '$name': $r"; sleep 2; shot "09-panel-$name"
+# Panel tabs sit in one row below the logo, ~37 pt apart, centred on the icon.
+# 0 keep awake, 1 sound, 2 system monitor, 3 network, 4 disks, 5 power, 6 utilities, 7 toggles
+offsets=(-132 -95 -57 -20 18 56 93 131)
+names=(keep-awake sound system-monitor network disks power utilities toggles)
+for i in 2 3 4 5 6 7; do
+  cliclick "c:$(( CX + offsets[i] )),$TABY" >> "$LOG" 2>&1
+  sleep 2; shot "06-panel-tab-$i-${names[i]}"
 done
+osa 'tell application "System Events" to key code 53' >/dev/null; sleep 1
+# close the panel if it is still open
+cliclick "c:$CX,$(( ${iy:-0} + 10 ))" >> "$LOG" 2>&1; sleep 1
+osa 'tell application "System Events" to key code 53' >/dev/null; sleep 1
+
+# ---- capsule: hover it (expands on hover), then click it -------------------------
+cliclick "m:$(( SW / 2 )),$(( ${iy:-0} + 12 ))" >> "$LOG" 2>&1; sleep 2; shot 07-capsule-hover
+cliclick "c:$(( SW / 2 )),$(( ${iy:-0} + 12 ))" >> "$LOG" 2>&1; sleep 3; shot 08-capsule-open
+step "windows after capsule click: $(dump_windows)"
+cliclick "m:$(( SW / 2 )),$(( SH / 2 ))" >> "$LOG" 2>&1
+osa 'tell application "System Events" to key code 53' >/dev/null; sleep 2
+
+# ---- clipboard history: default shortcut Ctrl+Opt+Cmd+V ---------------------------
+r=$(osa 'tell application "System Events" to keystroke "v" using {control down, option down, command down}')
+step "clipboard shortcut: $r"
+sleep 3; shot 09-clipboard-history
+step "windows with clipboard: $(dump_windows)"
+osa 'tell application "System Events" to key code 53' >/dev/null; sleep 2
 
 wait $REC_PID 2>/dev/null
 [[ -s "$REC" ]] && step "recording saved $(du -h "$REC" | cut -f1)" || step "recording EMPTY/FAILED: $(cat "$OUT/recording.log" 2>/dev/null)"

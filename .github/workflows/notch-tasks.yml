@@ -14,16 +14,26 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   smoke:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }}-${{ matrix.source }}-tcc${{ matrix.grant }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          # build = the fork built from source (ad-hoc signed)
+          # release = latest signed + notarized upstream release DMG
+          # grant 1 = write Accessibility/Screen Recording rows into TCC.db first
+          - { os: macos-15, source: build, grant: 1 }
+          - { os: macos-26, source: release, grant: 1 }
+          - { os: macos-15, source: release, grant: 0 }
+    env:
+      OUT: out/${{ matrix.os }}-${{ matrix.source }}-tcc${{ matrix.grant }}
+      GRANT_TCC: ${{ matrix.grant }}
     steps:
       - name: Record start
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -31,6 +41,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check out notch-tasks
+        if: matrix.source == 'build'
         uses: actions/checkout@v4
         with:
           repository: stevmolina/notch-tasks
@@ -39,37 +50,49 @@ jobs:
           persist-credentials: false
 
       - name: Build (ad-hoc signed)
+        if: matrix.source == 'build'
         working-directory: notch-tasks
         run: |
           s=$(date +%s)
           ./build.sh 2>&1 | tail -40
-          echo "BUILD_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
-          ls -la build/stage
+          echo "INSTALL_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
+          ./build/Vorssaint --selftest | tail -5
+          echo "APP_PATH=$PWD/build/stage/Vorssaint.app" >> "$GITHUB_ENV"
 
-      - name: Selftest
-        working-directory: notch-tasks
-        run: ./build/Vorssaint --selftest | tail -20
+      - name: Download latest signed release
+        if: matrix.source == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          s=$(date +%s)
+          gh release download -R vorssaint/vorssaint-utils -p '*.dmg' -D dmg
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/vdmg dmg/*.dmg >/dev/null
+          ditto /tmp/vdmg/Vorssaint.app "$RUNNER_TEMP/Vorssaint.app"
+          hdiutil detach /tmp/vdmg >/dev/null
+          spctl -a -vv "$RUNNER_TEMP/Vorssaint.app" 2>&1 || true
+          echo "INSTALL_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
+          echo "APP_PATH=$RUNNER_TEMP/Vorssaint.app" >> "$GITHUB_ENV"
 
       - name: Smoke test (launch, setup, capsule, panel, video)
         run: |
           s=$(date +%s)
-          bash scripts/notch-tasks-smoke.sh "notch-tasks/build/stage/Vorssaint.app" "out/${{ matrix.os }}"
+          bash scripts/notch-tasks-smoke.sh "$APP_PATH" "$OUT"
           echo "SMOKE_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
 
       - name: Timings
         if: always()
         run: |
-          mkdir -p "out/${{ matrix.os }}"
+          mkdir -p "$OUT"
           {
-            echo "runner=${{ matrix.os }}"
-            echo "build_seconds=${BUILD_SECONDS:-?}"
+            echo "runner=${{ matrix.os }} source=${{ matrix.source }} grant=${{ matrix.grant }}"
+            echo "install_seconds=${INSTALL_SECONDS:-?}"
             echo "smoke_seconds=${SMOKE_SECONDS:-?}"
             echo "job_seconds=$(( $(date +%s) - JOB_START ))"
-          } | tee "out/${{ matrix.os }}/timings.txt"
+          } | tee "$OUT/timings.txt"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: notch-tasks-${{ matrix.os }}
-          path: out/${{ matrix.os }}
+          name: notch-tasks-${{ matrix.os }}-${{ matrix.source }}-tcc${{ matrix.grant }}
+          path: ${{ env.OUT }}
           retention-days: 14
