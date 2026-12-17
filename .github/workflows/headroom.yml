@@ -1,0 +1,49 @@
+name: headroom
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/headroom.yml
+      - tools/headroom-test.sh
+      - tools/mac.swift
+
+jobs:
+  ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Headroom UI test
+        run: OUT="$PWD/out" bash tools/headroom-test.sh
+      - name: Upload proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headroom-${{ matrix.os }}
+          path: out/
+
+  build:
+    # Build from source too, to measure how long a SwiftPM build takes on the runner.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stevmolina/headroom
+      - name: Toolchain
+        run: xcode-select -p; swift --version
+      - name: swift build (release)
+        run: |
+          s=$(date +%s)
+          swift build -c release 2>&1 | tail -20
+          echo "BUILD_SECONDS=$(( $(date +%s) - s ))" | tee build-time.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: headroom-build-time
+          path: build-time.txt
