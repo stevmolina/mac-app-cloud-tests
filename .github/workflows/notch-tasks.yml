@@ -1,0 +1,75 @@
+name: notch-tasks smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: notch-tasks ref to build
+        default: main
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/notch-tasks.yml
+      - scripts/notch-tasks-smoke.sh
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - name: Record start
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - name: Check out notch-tasks
+        uses: actions/checkout@v4
+        with:
+          repository: stevmolina/notch-tasks
+          ref: ${{ inputs.ref || 'main' }}
+          path: notch-tasks
+          persist-credentials: false
+
+      - name: Build (ad-hoc signed)
+        working-directory: notch-tasks
+        run: |
+          s=$(date +%s)
+          ./build.sh 2>&1 | tail -40
+          echo "BUILD_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
+          ls -la build/stage
+
+      - name: Selftest
+        working-directory: notch-tasks
+        run: ./build/Vorssaint --selftest | tail -20
+
+      - name: Smoke test (launch, setup, capsule, panel, video)
+        run: |
+          s=$(date +%s)
+          bash scripts/notch-tasks-smoke.sh "notch-tasks/build/stage/Vorssaint.app" "out/${{ matrix.os }}"
+          echo "SMOKE_SECONDS=$(( $(date +%s) - s ))" >> "$GITHUB_ENV"
+
+      - name: Timings
+        if: always()
+        run: |
+          mkdir -p "out/${{ matrix.os }}"
+          {
+            echo "runner=${{ matrix.os }}"
+            echo "build_seconds=${BUILD_SECONDS:-?}"
+            echo "smoke_seconds=${SMOKE_SECONDS:-?}"
+            echo "job_seconds=$(( $(date +%s) - JOB_START ))"
+          } | tee "out/${{ matrix.os }}/timings.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: notch-tasks-${{ matrix.os }}
+          path: out/${{ matrix.os }}
+          retention-days: 14
